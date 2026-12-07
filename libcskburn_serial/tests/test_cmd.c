@@ -170,6 +170,18 @@ int main(void)
     reset();
     assert(cskburn_serial_erase(&dev, TARGET_EMMC, 0, 0) == -EINVAL && writes == 0);
     assert(cskburn_serial_erase(&dev, TARGET_EMMC, 0xFFFFFFFE, 3) == -EINVAL && writes == 0);
+    reset(); response(0xD5, 0xCE, 1, NULL, 0);
+    assert(cmd_flash_unlock(&dev) == 0xCE);
+    reset(); response(0xD5, 0xCE, 1, NULL, 0);
+    assert(cskburn_serial_unlock(&dev, TARGET_FLASH) == 0xCE);
+    reset(); response(0xD4, 0xCE, 1, NULL, 0);
+    assert(cskburn_serial_lock(&dev, TARGET_FLASH) == 0xCE);
+    assert(strcmp(cskburn_strerror(0x0A), "Device busy or write queue full") == 0);
+    assert(strcmp(cskburn_strerror(0xC4), "Device SPI flash operation failed") == 0);
+    assert(strcmp(cskburn_strerror(0xCE),
+                   "Flash model does not support lock/unlock in current loader") == 0);
+    assert(strcmp(cskburn_strerror(0xFF), "Command not implemented by loader") == 0);
+    assert(strcmp(cskburn_strerror(0x7F), "Device reported an error") == 0);
     puts("PASS: Loader status order, short/error responses, read lengths, stream ACK and final MD5");
     return 0;
 }

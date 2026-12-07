@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <libgen.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -41,19 +42,20 @@ int _isatty(int);
 	do {                                                                                    \
 		int _r = (ret);                                                                     \
 		if (_r > 0) {                                                                       \
-			LOGE("ERROR [D%02X]: Device reported error: " fmt, (uint8_t)_r, ##__VA_ARGS__); \
+			LOGE("ERROR [D%02X]: %s: " fmt, (uint8_t)_r, cskburn_strerror(_r),              \
+					##__VA_ARGS__);                                                         \
 		} else {                                                                            \
 			LOGE("ERROR [E%04d]: %s: " fmt, -_r, cskburn_strerror(_r), ##__VA_ARGS__);      \
 		}                                                                                   \
 	} while (0)
-#define ERR_RET_NO_CTX(ret)                                            \
-	do {                                                               \
-		int _r = (ret);                                                \
-		if (_r > 0) {                                                  \
-			LOGE("ERROR [D%02X]: Device reported error", (uint8_t)_r); \
-		} else {                                                       \
-			LOGE("ERROR [E%04d]: %s", -_r, cskburn_strerror(_r));      \
-		}                                                              \
+#define ERR_RET_NO_CTX(ret)                                              \
+	do {                                                                 \
+		int _r = (ret);                                                  \
+		if (_r > 0) {                                                    \
+			LOGE("ERROR [D%02X]: %s", (uint8_t)_r, cskburn_strerror(_r));\
+		} else {                                                         \
+			LOGE("ERROR [E%04d]: %s", -_r, cskburn_strerror(_r));        \
+		}                                                                \
 	} while (0)
 
 #define DEFAULT_BAUD 3000000
@@ -500,6 +502,58 @@ validate_flash_layout_area(
 			"%s region 0x%08X-0x%08" PRIX64 " crosses a physical flash boundary", op, addr,
 			end);
 	return -CSKBURN_ERR_ARG_ADDR_OUT_OF_BOUNDS;
+}
+
+static void
+format_flash_ids(char *buf, size_t size, bool logical_layout,
+		const cskburn_flash_layout_t *layout, uint32_t flash_id)
+{
+	if (logical_layout && layout != NULL && layout->flash_count > 1) {
+		size_t pos = 0;
+		for (uint32_t i = 0; i < layout->flash_count && pos < size; i++) {
+			uint32_t id = layout->flash_id[i];
+			int n = snprintf(buf + pos, size - pos, "%sflash%u-id=%02X%02X%02X",
+					i == 0 ? "" : ", ", i, id & 0xFF, (id >> 8) & 0xFF, (id >> 16) & 0xFF);
+			if (n < 0) {
+				break;
+			}
+			pos += (size_t)n < size - pos ? (size_t)n : size - pos;
+		}
+		return;
+	}
+	if (flash_id != 0) {
+		snprintf(buf, size, "flash-id=%02X%02X%02X", flash_id & 0xFF,
+				(flash_id >> 8) & 0xFF, (flash_id >> 16) & 0xFF);
+	} else {
+		snprintf(buf, size, "flash-id=unknown");
+	}
+}
+
+static void
+report_flash_protection_error(cskburn_serial_device_t *dev, int ret, const char *action,
+		cskburn_serial_target_t target, bool logical_layout,
+		const cskburn_flash_layout_t *layout, uint32_t flash_id)
+{
+	char ids[128] = {0};
+	format_flash_ids(ids, sizeof(ids), logical_layout, layout, flash_id);
+
+	if (ret == 0xCE) {
+		ERR_RET(ret, "%s (%s)", action, ids);
+		return;
+	}
+	if (ret == 0xC4 && target == TARGET_FLASH) {
+		cskburn_flash_protection_t prot = CSKBURN_FLASH_PROTECTION_UNKNOWN;
+		if (cskburn_serial_get_flash_protection(dev, target, &prot) == 0 &&
+				prot == CSKBURN_FLASH_PROTECTION_UNKNOWN) {
+			ERR_RET(ret, "%s (%s; flash model not supported for lock/unlock by current loader)",
+					action, ids);
+			return;
+		}
+		ERR_RET(ret, "%s (%s; status register write failed or protected by /WP or SRP)",
+				action, ids);
+		return;
+	}
+	ERR_RET(ret, "%s (%s)", action, ids);
 }
 
 static int serial_burn(cskburn_partition_t *parts, int parts_cnt);
@@ -1174,6 +1228,11 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 	bool burner_ready = false;
 	bool flash_index_selected = false;
 	bool flash_locked = false;
+	uint64_t flash_size = 0;
+	uint32_t flash_id = 0;
+	cskburn_flash_layout_t flash_layout = {0};
+	bool logical_flash_layout = false;
+	bool use_dual_flash = false;
 
 	cskburn_reset_strategy_t effective_strategy = CSKBURN_RESET_RTS_BOOT;
 
@@ -1209,7 +1268,7 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 	if (options.read_chip_id) {
 		uint8_t id[CHIP_ID_LEN] = {0};
 		if ((ret = cskburn_serial_read_chip_id(dev, id)) != 0) {
-			ERR_RET_NO_CTX(ret);
+			ERR_RET(ret, "read chip ID");
 			goto err_enter;
 		}
 
@@ -1222,13 +1281,7 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 		}
 	}
 
-	uint64_t flash_size = 0;
-	cskburn_flash_layout_t flash_layout = {0};
-	bool logical_flash_layout = false;
-	bool use_dual_flash = false;
-
 	if (options.target == TARGET_FLASH) {
-		uint32_t flash_id = 0;
 
 		int layout_ret = options.chip->serial == CHIP_ARCS ?
 				cskburn_serial_get_flash_layout(dev, &flash_layout) : -ENOTSUP;
@@ -1316,7 +1369,8 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 
 	if (options.unlock) {
 		if ((ret = cskburn_serial_unlock(dev, options.target)) != 0) {
-			ERR_RET_NO_CTX(ret);
+			report_flash_protection_error(dev, ret, "unlock flash", options.target,
+					logical_flash_layout, &flash_layout, flash_id);
 			goto err_enter;
 		}
 	}
@@ -1474,7 +1528,8 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 		} else if (protection == CSKBURN_FLASH_PROTECTION_ACTIVE) {
 			LOGI("Flash is locked; unlocking automatically...");
 			if ((ret = cskburn_serial_unlock(dev, options.target)) != 0) {
-				ERR_RET_NO_CTX(ret);
+				report_flash_protection_error(dev, ret, "auto-unlock flash", options.target,
+						logical_flash_layout, &flash_layout, flash_id);
 				goto err_enter;
 			}
 		}
@@ -1495,7 +1550,7 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 			}
 		} else {
 			if ((ret = cskburn_serial_erase_all(dev, options.target, flash_size)) != 0) {
-				ERR_RET_NO_CTX(ret);
+				ERR_RET(ret, "erase entire flash");
 				goto err_enter;
 			}
 		}
@@ -1575,7 +1630,8 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 
 	if (options.lock) {
 		if ((ret = cskburn_serial_lock(dev, options.target)) != 0) {
-			ERR_RET_NO_CTX(ret);
+			report_flash_protection_error(dev, ret, "lock flash", options.target,
+					logical_flash_layout, &flash_layout, flash_id);
 			goto err_write;
 		}
 		flash_locked = true;
@@ -1609,7 +1665,8 @@ err_enter:
 	if (burner_ready && options.lock && !flash_locked) {
 		int cleanup_ret = cskburn_serial_lock(dev, options.target);
 		if (cleanup_ret != 0) {
-			ERR_RET(cleanup_ret, "lock flash during cleanup");
+			report_flash_protection_error(dev, cleanup_ret, "lock flash during cleanup",
+					options.target, logical_flash_layout, &flash_layout, flash_id);
 			if (ret == 0) ret = cleanup_ret;
 		}
 	}

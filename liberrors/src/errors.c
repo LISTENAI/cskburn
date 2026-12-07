@@ -1,14 +1,47 @@
 #include "cskburn_errors.h"
 
 #include <errno.h>
+#include <stdint.h>
 
 const char *
 cskburn_strerror(int err)
 {
 	if (err > 0) {
-		// Device-reported status byte. Meaning is contextual; CLI prints
-		// the byte value alongside operation context.
-		return "Device reported an error";
+		switch ((uint8_t)err) {
+			case 0x0A:
+				return "Device busy or write queue full";
+			case 0xC0:
+				return "Device rejected command: bad data length";
+			case 0xC1:
+				return "Device rejected command: bad data checksum";
+			case 0xC2:
+				return "Device rejected command: bad block size";
+			case 0xC3:
+				return "Device rejected command: invalid command or parameter";
+			case 0xC4:
+				return "Device SPI flash operation failed";
+			case 0xC5:
+				return "Device SPI flash unlock failed";
+			case 0xC6:
+				return "Device not in flash mode";
+			case 0xC8:
+				return "Device received insufficient data";
+			case 0xC9:
+				return "Device received too much data";
+			case 0xCA:
+				return "Device received out-of-sequence data";
+			case 0xCB:
+				return "Device flash readback verification failed";
+			case 0xCC:
+			case 0xCD:
+				return "Device operation timed out";
+			case 0xCE:
+				return "Flash model does not support lock/unlock in current loader";
+			case 0xFF:
+				return "Command not implemented by loader";
+			default:
+				return "Device reported an error";
+		}
 	}
 
 	int code = -err;

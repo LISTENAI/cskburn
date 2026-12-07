@@ -107,6 +107,11 @@
 | `E7003` | 写入 Flash 失败 | 降低 `-b`、检查供电稳定性 |
 | `E7004` | 写入 NAND 失败 | 同 E7003 |
 | `E7005` | 写入 RAM 失败（`-r` 模式） | 确认 `--jump` 地址与 RAM 区间合法 |
+| `E7006` | 读取 eMMC 失败 | 降低 `-b`、检查供电与 eMMC 初始化 |
+| `E7007` | 擦除 eMMC 失败 | 检查擦除地址范围、降低 `-b` |
+| `E7008` | 写入 eMMC 失败 | 降低 `-b`、检查供电稳定性 |
+| `E7009` | 锁定 Flash 失败 | 检查 Flash 型号是否支持及连接状态 |
+| `E7010` | 解锁 Flash 失败 | 检查 Flash 型号是否支持、`/WP` 引脚及保护寄存器状态 |
 
 ### E8xxx — 校验
 
@@ -127,9 +132,14 @@
 
 ### D## — 设备侧状态字节
 
-形如 `ERROR [D0A]: Device reported error: partition 1`，前缀为 `D` 表示芯片内 burner 返回的业务状态码：
+形如 `ERROR [D0A]: Device busy or write queue full: partition 1`，前缀为 `D` 表示芯片内 burner 返回的业务状态码：
 
 - `D0A`：Flash 繁忙或写入队列满。工具会自动延迟重试；若仍复现，通常是擦除异常或供电不稳。
+- `DC3`：无效命令或参数不合法（如不支持的参数长度或跨双 Flash 边界）。
+- `DC4`：SPI Flash 操作失败。若发生在 `--lock` / `--unlock` 阶段，可能是旧版 burner 尚未适配该 Flash 型号（可用 `-v` 或报错中的 `flash-id` 核对），或硬件 `/WP` 引脚拉低 / SRP 锁死导致状态寄存器无法写入。
+- `DC5`：SPI Flash 解锁失败。
+- `DCE`：当前 burner 未适配该 Flash 型号的加解锁操作，请升级 burner 或通过 `--burner` 指定适配版本。
+- `DFF`：当前 burner 未实现该指令。
 - 其他字节码含义依具体命令而定，请结合上下文（如 `partition N`）反馈给维护者。
 
 ---
