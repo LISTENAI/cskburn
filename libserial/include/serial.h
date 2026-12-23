@@ -18,6 +18,7 @@ ssize_t serial_write(serial_dev_t *dev, const void *buf, size_t count, uint64_t 
 
 void serial_discard_input(serial_dev_t *dev);
 void serial_discard_output(serial_dev_t *dev);
+uint64_t serial_rx_discard_seq(const serial_dev_t *dev);
 
 #define SERIAL_HIGH false
 #define SERIAL_LOW true
