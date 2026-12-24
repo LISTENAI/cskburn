@@ -480,30 +480,6 @@ validate_flash_bounds(uint32_t addr, uint32_t size, uint64_t flash_size, const c
 	return 0;
 }
 
-static int
-validate_flash_layout_area(
-		const cskburn_flash_layout_t *layout, uint32_t addr, uint32_t size, const char *op)
-{
-	uint64_t start = 0;
-	uint64_t end = (uint64_t)addr + size;
-
-	if (layout == NULL || size == 0) {
-		return 0;
-	}
-	for (uint32_t i = 0; i < layout->flash_count; i++) {
-		uint64_t limit = start + layout->flash_size[i];
-		if (addr >= start && end <= limit) {
-			return 0;
-		}
-		start = limit;
-	}
-
-	ERR_CTX(CSKBURN_ERR_ARG_ADDR_OUT_OF_BOUNDS,
-			"%s region 0x%08X-0x%08" PRIX64 " crosses a physical flash boundary", op, addr,
-			end);
-	return -CSKBURN_ERR_ARG_ADDR_OUT_OF_BOUNDS;
-}
-
 static void
 format_flash_ids(char *buf, size_t size, bool logical_layout,
 		const cskburn_flash_layout_t *layout, uint32_t flash_id)
@@ -1392,11 +1368,6 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 					 flash_size, "read")) != 0) {
 			goto err_enter;
 		}
-		if (options.target == TARGET_FLASH && logical_flash_layout &&
-				(ret = validate_flash_layout_area(&flash_layout, options.read_parts[i].addr,
-						 options.read_parts[i].size, "read")) != 0) {
-			goto err_enter;
-		}
 	}
 
 	for (int i = 0; i < options.erase_count; i++) {
@@ -1416,21 +1387,11 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 							options.erase_parts[i].size, flash_size, "erase")) != 0) {
 			goto err_enter;
 		}
-		if (options.target == TARGET_FLASH && logical_flash_layout &&
-				(ret = validate_flash_layout_area(&flash_layout, options.erase_parts[i].addr,
-						 options.erase_parts[i].size, "erase")) != 0) {
-			goto err_enter;
-		}
 	}
 
 	for (int i = 0; i < options.verify_count; i++) {
 		if ((ret = validate_flash_bounds(options.verify_parts[i].addr, options.verify_parts[i].size,
 					 flash_size, "verify")) != 0) {
-			goto err_enter;
-		}
-		if (options.target == TARGET_FLASH && logical_flash_layout &&
-				(ret = validate_flash_layout_area(&flash_layout, options.verify_parts[i].addr,
-						 options.verify_parts[i].size, "verify")) != 0) {
 			goto err_enter;
 		}
 	}
@@ -1458,11 +1419,6 @@ serial_burn(cskburn_partition_t *parts, int parts_cnt)
 					 parts[i].addr, parts[i].reader->size, flash_size, "partition")) != 0) {
 				goto err_enter;
 			}
-		}
-		if (options.target == TARGET_FLASH && logical_flash_layout &&
-				(ret = validate_flash_layout_area(&flash_layout, parts[i].addr,
-						 parts[i].reader->size, "partition")) != 0) {
-			goto err_enter;
 		}
 
 		if (options.verify_all) {

@@ -5,14 +5,21 @@
 #include <string.h>
 #include "cmd.h"
 #include "core.h"
+#include "mbedtls/md5.h"
 
-static uint8_t frames[8][8192];
-static ssize_t sizes[8];
+static uint8_t frames[16][8192];
+static ssize_t sizes[16];
 static unsigned count, next, writes;
 static uint8_t sent[8192];
 static size_t sent_size;
+static uint8_t sent_log[16][128];
+static size_t sent_log_len[16];
+static unsigned sent_log_count;
 static uint8_t output[8192];
 static uint32_t output_size;
+static int32_t prog_cur[16];
+static uint32_t prog_tot[16];
+static unsigned prog_count;
 
 void serial_discard_input(serial_dev_t *dev) { (void)dev; }
 void serial_discard_output(serial_dev_t *dev) { (void)dev; }
@@ -22,6 +29,12 @@ ssize_t slip_write(slip_dev_t *dev, const uint8_t *buf, size_t len, uint64_t tim
     (void)dev; (void)timeout;
     assert(len <= sizeof(sent));
     memcpy(sent, buf, len); sent_size = len; writes++;
+    if (sent_log_count < 16) {
+        size_t copy = len < sizeof(sent_log[0]) ? len : sizeof(sent_log[0]);
+        memcpy(sent_log[sent_log_count], buf, copy);
+        sent_log_len[sent_log_count] = len;
+        sent_log_count++;
+    }
     return len;
 }
 ssize_t slip_read(slip_dev_t *dev, uint8_t *buf, size_t len, uint64_t timeout)
@@ -48,11 +61,31 @@ ssize_t serial_write(serial_dev_t *dev, const void *buf, size_t len, uint64_t ti
 slip_dev_t *slip_init(serial_dev_t *dev, size_t tx, size_t rx)
 { (void)dev; (void)tx; (void)rx; return NULL; }
 void slip_deinit(slip_dev_t **dev) { (void)dev; }
-static void reset(void) { count = next = writes = output_size = 0; }
+static void reset(void) { count = next = writes = output_size = sent_log_count = prog_count = 0; }
 static void raw(const void *data, size_t len)
 {
-    assert(count < 8 && len <= sizeof(frames[0]));
+    assert(count < 16 && len <= sizeof(frames[0]));
     memcpy(frames[count], data, len); sizes[count++] = len;
+}
+static void record_progress(int32_t cur, uint32_t total)
+{
+    if (prog_count < 16) {
+        prog_cur[prog_count] = cur;
+        prog_tot[prog_count] = total;
+        prog_count++;
+    }
+}
+typedef struct {
+    const uint8_t *data;
+    uint32_t off;
+} test_reader_ctx_t;
+static uint32_t read_test_data(reader_t *reader, uint8_t *buf, uint32_t len)
+{
+    test_reader_ctx_t *ctx = (test_reader_ctx_t *)reader->ctx;
+    if (ctx->off + len > reader->size) len = reader->size - ctx->off;
+    memcpy(buf, ctx->data + ctx->off, len);
+    ctx->off += len;
+    return len;
 }
 static void response(uint8_t op, uint8_t first, uint8_t second, const void *payload, size_t len)
 {
@@ -182,6 +215,93 @@ int main(void)
                    "Flash model does not support lock/unlock in current loader") == 0);
     assert(strcmp(cskburn_strerror(0xFF), "Command not implemented by loader") == 0);
     assert(strcmp(cskburn_strerror(0x7F), "Device reported an error") == 0);
-    puts("PASS: Loader status order, short/error responses, read lengths, stream ACK and final MD5");
+
+    /* 双 Flash（16 MB + 8 MB = 24 MB）跨边界擦除、写入、读取、MD5 回退测试。 */
+    cskburn_flash_layout_t dual = {
+        .version = 1,
+        .capabilities = CSKBURN_FLASH_LAYOUT_CAP_LOGICAL_ADDRESSING |
+                        CSKBURN_FLASH_LAYOUT_CAP_READ_STREAM,
+        .flash_count = 2,
+        .total_size = 24U * 1024U * 1024U,
+        .flash_id = {0x204018U, 0x1C7117U},
+        .flash_size = {16U * 1024U * 1024U, 8U * 1024U * 1024U},
+    };
+    reset(); response(0xF6, 0, 0, &dual, sizeof(dual));
+    assert(cskburn_serial_get_flash_layout(&dev, &dual) == 0 && dev.has_flash_layout && dev.read_stream);
+
+    /* 跨边界擦除 0x00FFF000:8192 -> 0x00FFF000+4096, 0x01000000+4096 */
+    reset(); response(0xD1, 0, 0, NULL, 0); response(0xD1, 0, 0, NULL, 0);
+    assert(cskburn_serial_erase(&dev, TARGET_FLASH, 0x00FFF000U, 8192U) == 0);
+    assert(sent_log_count == 2);
+    uint32_t w0 = 0, w1 = 0;
+    memcpy(&w0, sent_log[0] + 8, 4); memcpy(&w1, sent_log[0] + 12, 4);
+    assert(sent_log[0][1] == 0xD1 && w0 == 0x00FFF000U && w1 == 4096U);
+    memcpy(&w0, sent_log[1] + 8, 4); memcpy(&w1, sent_log[1] + 12, 4);
+    assert(sent_log[1][1] == 0xD1 && w0 == 0x01000000U && w1 == 4096U);
+    assert(cskburn_serial_erase(&dev, TARGET_FLASH, 0x017FF000U, 8192U) == -EINVAL);
+
+    /* 跨边界写入 0x00FFF000 (5000 字节) -> 4096 + 904，累计进度 4096/5000, 5000/5000 */
+    uint8_t wr_buf[5000];
+    for (size_t i = 0; i < sizeof(wr_buf); i++) wr_buf[i] = (uint8_t)(i * 13U + 7U);
+    test_reader_ctx_t rctx = {.data = wr_buf, .off = 0};
+    reader_t reader = {.read = read_test_data, .size = sizeof(wr_buf), .ctx = &rctx};
+    reset();
+    response(0x02, 0, 0, NULL, 0); response(0x03, 0, 0, NULL, 0); response(0x04, 0, 0, NULL, 0);
+    response(0x02, 0, 0, NULL, 0); response(0x03, 0, 0, NULL, 0); response(0x04, 0, 0, NULL, 0);
+    assert(cskburn_serial_write(&dev, TARGET_FLASH, 0x00FFF000U, &reader, 0, record_progress) == 0);
+    assert(sent_log_count == 6 && rctx.off == 5000U);
+    memcpy(&w0, sent_log[0] + 8, 4); memcpy(&w1, sent_log[0] + 20, 4);
+    assert(sent_log[0][1] == 0x02 && w0 == 4096U && w1 == 0x00FFF000U);
+    memcpy(&w0, sent_log[3] + 8, 4); memcpy(&w1, sent_log[3] + 20, 4);
+    assert(sent_log[3][1] == 0x02 && w0 == 904U && w1 == 0x01000000U);
+    assert(prog_count == 2 && prog_cur[0] == 4096 && prog_tot[0] == 5000 &&
+           prog_cur[1] == 5000 && prog_tot[1] == 5000);
+
+    /* 跨边界流式读取 0x00FFFFFD:7 (3 + 4) 及总 MD5 合并校验 */
+    const uint8_t part0[3] = {0x11, 0x22, 0x33};
+    const uint8_t part1[4] = {0x44, 0x55, 0x66, 0x77};
+    uint8_t all7[7] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    uint8_t md5_p0[16], md5_p1[16], md5_all[16];
+    mbedtls_md5(part0, sizeof(part0), md5_p0);
+    mbedtls_md5(part1, sizeof(part1), md5_p1);
+    mbedtls_md5(all7, sizeof(all7), md5_all);
+    reset();
+    response(0xD2, 0, 0, NULL, 0); raw(part0, 3); raw(md5_p0, 16);
+    response(0xD2, 0, 0, NULL, 0); raw(part1, 4); raw(md5_p1, 16);
+    assert(cskburn_serial_read(&dev, TARGET_FLASH, 0x00FFFFFDU, 7, &writer, got_md5, record_progress) == 0);
+    assert(output_size == 7 && memcmp(output, all7, 7) == 0 && memcmp(got_md5, md5_all, 16) == 0);
+    assert(prog_count == 2 && prog_cur[0] == 3 && prog_cur[1] == 7 && prog_tot[1] == 7);
+
+    /* 分段 MD5 损坏必须返回 -CSKBURN_ERR_VERIFY_MISMATCH */
+    uint8_t bad_md5[16]; memcpy(bad_md5, md5_p1, 16); bad_md5[0] ^= 0xFF;
+    reset();
+    response(0xD2, 0, 0, NULL, 0); raw(part0, 3); raw(md5_p0, 16);
+    response(0xD2, 0, 0, NULL, 0); raw(part1, 4); raw(bad_md5, 16);
+    assert(cskburn_serial_read(&dev, TARGET_FLASH, 0x00FFFFFDU, 7, &writer, got_md5, NULL) ==
+           -CSKBURN_ERR_VERIFY_MISMATCH);
+
+    /* 跨边界 legacy 读取 0x00FFFFFD:7 (3 + 4) */
+    dev.read_stream = false;
+    reset();
+    response(0x0E, 0, 0, part0, 3); response(0x13, 0, 0, md5_p0, 16);
+    response(0x0E, 0, 0, part1, 4); response(0x13, 0, 0, md5_p1, 16);
+    assert(cskburn_serial_read(&dev, TARGET_FLASH, 0x00FFFFFDU, 7, &writer, got_md5, NULL) == 0);
+    assert(output_size == 7 && memcmp(output, all7, 7) == 0 && memcmp(got_md5, md5_all, 16) == 0);
+    dev.read_stream = true;
+
+    /* verify: 设备端单命令成功 */
+    reset(); response(0x13, 0, 0, md5_all, 16);
+    assert(cskburn_serial_verify(&dev, TARGET_FLASH, 0x00FFFFFDU, 7, got_md5) == 0);
+    assert(memcmp(got_md5, md5_all, 16) == 0 && writes == 1);
+
+    /* verify: 旧 Loader 返回 0xC3 时自动回退分段读取并计算合并 MD5 */
+    reset();
+    response(0x13, 0xC3, 1, NULL, 0);
+    response(0xD2, 0, 0, NULL, 0); raw(part0, 3); raw(md5_p0, 16);
+    response(0xD2, 0, 0, NULL, 0); raw(part1, 4); raw(md5_p1, 16);
+    assert(cskburn_serial_verify(&dev, TARGET_FLASH, 0x00FFFFFDU, 7, got_md5) == 0);
+    assert(memcmp(got_md5, md5_all, 16) == 0);
+
+    puts("PASS: Loader status order, short/error responses, read lengths, stream ACK, final MD5, and cross-flash ops");
     return 0;
 }

@@ -18,6 +18,7 @@ target_link_libraries(${PROJECT_NAME} portable)
 target_link_libraries(${PROJECT_NAME} serial)
 target_link_libraries(${PROJECT_NAME} slip)
 target_link_libraries(${PROJECT_NAME} io)
+target_link_libraries(${PROJECT_NAME} mbedtls)
 
 if($ENV{TRACE_DATA})
     target_compile_options(${PROJECT_NAME} PRIVATE -DTRACE_DATA=$ENV{TRACE_DATA})
