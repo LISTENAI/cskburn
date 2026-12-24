@@ -24,6 +24,7 @@ int _isatty(int);
 #include "cskburn_serial.h"
 #include "fsio.h"
 #include "verify.h"
+#include "version.h"
 
 #define MAX_IMAGE_SIZE (32 * 1024 * 1024)
 #define MAX_FLASH_PARTS 20
@@ -448,7 +449,7 @@ print_help(const char *progname)
 static void
 print_version(void)
 {
-	LOGI("%s (%d)", GIT_TAG, GIT_INCREMENT);
+	LOGI("%s (%d, %s%s)", GIT_TAG, GIT_INCREMENT, GIT_COMMIT, GIT_DIRTY);
 }
 
 #ifndef WITHOUT_USB
