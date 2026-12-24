@@ -1,11 +1,11 @@
 {
   "arcs": {
     "repository": "burner_arcs",
-    "branch": "develop",
-    "commit": "288f7b66a16eef89a6c0aa21a6fb241c9f1844cd",
+    "branch": "main",
+    "commit": "aa1d9c2c301b306fcd29ef9b942e0029d31df0f0",
     "baseline_commit": "09ccc9e9c3a0568c058de8392d72ee198aa97aa7",
-    "sha256": "2b55a9a276ab3242c990a1fcc1cdac66e9a31ab48c2232d8867353e00dcd87d3",
-    "bytes": 87488,
+    "sha256": "867eddf7dfd947b603ef80aebd436972decfcf6bf24003e6cfc65850589abca1",
+    "bytes": 88208,
     "toolchain": "Nuclei 25.02 / GCC 14.2.1"
   },
   "venusa": {
