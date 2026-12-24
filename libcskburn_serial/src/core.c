@@ -9,6 +9,7 @@
 #include "cmd.h"
 #include "cskburn_serial.h"
 #include "log.h"
+#include "mbedtls/md5.h"
 #include "msleep.h"
 #include "serial.h"
 #include "slip.h"
@@ -329,6 +330,8 @@ cskburn_serial_enter(
 	bool custom_burner = burner != NULL && len > 0;
 	dev->loader_running = false;
 	dev->flash_layout_queried = false;
+	dev->has_flash_layout = false;
+	memset(&dev->flash_layout, 0, sizeof(dev->flash_layout));
 	dev->read_stream = !custom_burner && dev->burner_info->supports_read_flash_stream;
 
 	if ((burner == NULL || len == 0) && dev->burner_img != NULL && dev->burner_len > 0) {
@@ -492,6 +495,90 @@ try_emmc_block(cskburn_serial_device_t *dev, uint8_t *data, uint32_t data_len, u
 	return ret;
 }
 
+typedef struct {
+	uint32_t addr;
+	uint32_t size;
+} flash_segment_t;
+
+static int
+split_flash_segments(cskburn_serial_device_t *dev, cskburn_serial_target_t target, uint32_t addr,
+		uint32_t size, flash_segment_t *segs, uint32_t max_segs, uint32_t *seg_count)
+{
+	if (size == 0 || segs == NULL || max_segs == 0 || seg_count == NULL ||
+			(uint64_t)addr + size > (1ULL << 32)) {
+		return -EINVAL;
+	}
+	if (target != TARGET_FLASH || !dev->has_flash_layout || dev->flash_layout.flash_count <= 1) {
+		segs[0].addr = addr;
+		segs[0].size = size;
+		*seg_count = 1;
+		return 0;
+	}
+
+	uint64_t end = (uint64_t)addr + size;
+	if (end > dev->flash_layout.total_size) {
+		return -EINVAL;
+	}
+
+	uint64_t base = 0;
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < dev->flash_layout.flash_count; i++) {
+		uint64_t limit = base + dev->flash_layout.flash_size[i];
+		uint64_t seg_start = addr > base ? addr : base;
+		uint64_t seg_end = end < limit ? end : limit;
+		if (seg_start < seg_end) {
+			if (count >= max_segs) {
+				return -EINVAL;
+			}
+			segs[count].addr = (uint32_t)seg_start;
+			segs[count].size = (uint32_t)(seg_end - seg_start);
+			count++;
+		}
+		base = limit;
+	}
+	if (count == 0) {
+		return -EINVAL;
+	}
+	*seg_count = count;
+	return 0;
+}
+
+typedef struct {
+	writer_t *inner;
+	bool verify;
+	mbedtls_md5_context seg_md5;
+	mbedtls_md5_context all_md5;
+	uint32_t total_received;
+	uint32_t total_size;
+	void (*on_progress)(int32_t read_bytes, uint32_t total_bytes);
+} tee_writer_ctx_t;
+
+static uint32_t
+tee_writer_write(writer_t *writer, const uint8_t *buf, uint32_t size)
+{
+	tee_writer_ctx_t *ctx = (tee_writer_ctx_t *)writer->ctx;
+	uint32_t wrote = ctx->inner->write(ctx->inner, buf, size);
+	if (wrote > 0) {
+		if (ctx->verify) {
+			mbedtls_md5_update(&ctx->seg_md5, buf, wrote);
+			mbedtls_md5_update(&ctx->all_md5, buf, wrote);
+		}
+		ctx->total_received += wrote;
+		if (ctx->on_progress != NULL) {
+			ctx->on_progress((int32_t)ctx->total_received, ctx->total_size);
+		}
+	}
+	return wrote;
+}
+
+static uint32_t
+discard_writer_write(writer_t *writer, const uint8_t *buf, uint32_t size)
+{
+	(void)writer;
+	(void)buf;
+	return size;
+}
+
 int
 cskburn_serial_write(cskburn_serial_device_t *dev, cskburn_serial_target_t target, uint32_t addr,
 		reader_t *reader, uint32_t jump,
@@ -499,18 +586,66 @@ cskburn_serial_write(cskburn_serial_device_t *dev, cskburn_serial_target_t targe
 {
 	int ret;
 	uint32_t offset, length;
-	uint32_t blocks = BLOCKS(reader->size, FLASH_BLOCK_SIZE);
-
+	uint8_t buffer[FLASH_BLOCK_SIZE];
 	uint64_t t1 = time_monotonic();
 
-	int err_code;
 	if (target == TARGET_FLASH) {
-		err_code = CSKBURN_ERR_FLASH_WRITE_FAILED;
-		if ((ret = cmd_flash_begin(dev, reader->size, blocks, FLASH_BLOCK_SIZE, addr)) != 0) {
-			LOGD_RET(ret, "DEBUG: flash_begin failed");
-			return ret > 0 ? ret : -err_code;
+		flash_segment_t segs[CSKBURN_FLASH_LAYOUT_MAX_DEVICES];
+		uint32_t seg_count = 0;
+		if ((ret = split_flash_segments(dev, target, addr, reader->size, segs,
+					 CSKBURN_FLASH_LAYOUT_MAX_DEVICES, &seg_count)) != 0) {
+			return ret;
 		}
-	} else if (target == TARGET_NAND) {
+
+		uint32_t written_base = 0;
+		for (uint32_t s = 0; s < seg_count; s++) {
+			uint32_t seg_size = segs[s].size;
+			uint32_t blocks = BLOCKS(seg_size, FLASH_BLOCK_SIZE);
+
+			if ((ret = cmd_flash_begin(dev, seg_size, blocks, FLASH_BLOCK_SIZE, segs[s].addr)) !=
+					0) {
+				LOGD_RET(ret, "DEBUG: flash_begin at 0x%08X failed", segs[s].addr);
+				return ret > 0 ? ret : -CSKBURN_ERR_FLASH_WRITE_FAILED;
+			}
+
+			for (uint32_t i = 0; i < blocks; i++) {
+				offset = FLASH_BLOCK_SIZE * i;
+				length = FLASH_BLOCK_SIZE;
+
+				if (offset + length > seg_size) {
+					length = seg_size - offset;
+				}
+
+				if (reader->read(reader, buffer, length) != length) {
+					return -CSKBURN_ERR_FILE_READ_FAILED;
+				}
+
+				if ((ret = try_flash_block(dev, buffer, length, i)) != 0) {
+					LOGD_RET(ret, "DEBUG: flash_block %u at 0x%08X failed", i, segs[s].addr);
+					return ret > 0 ? ret : -CSKBURN_ERR_FLASH_WRITE_FAILED;
+				}
+
+				if (on_progress != NULL) {
+					on_progress((int32_t)(written_base + offset + length), reader->size);
+				}
+			}
+
+			if ((ret = cmd_flash_finish(dev)) != 0) {
+				LOGD_RET(ret, "DEBUG: flash_finish at 0x%08X failed", segs[s].addr);
+				return ret > 0 ? ret : -CSKBURN_ERR_FLASH_WRITE_FAILED;
+			}
+
+			written_base += seg_size;
+		}
+
+		uint64_t t2 = time_monotonic();
+		print_time_spent_with_speed("Writing", t1, t2, reader->size);
+		return 0;
+	}
+
+	uint32_t blocks = BLOCKS(reader->size, FLASH_BLOCK_SIZE);
+	int err_code;
+	if (target == TARGET_NAND) {
 		err_code = CSKBURN_ERR_NAND_WRITE_FAILED;
 		if ((ret = cmd_nand_begin(dev, reader->size, blocks, FLASH_BLOCK_SIZE, addr)) != 0) {
 			LOGD_RET(ret, "DEBUG: nand_begin failed");
@@ -532,8 +667,6 @@ cskburn_serial_write(cskburn_serial_device_t *dev, cskburn_serial_target_t targe
 		return -EINVAL;
 	}
 
-	uint8_t buffer[FLASH_BLOCK_SIZE];
-
 	uint32_t i = 0;
 	while (i < blocks) {
 		offset = FLASH_BLOCK_SIZE * i;
@@ -547,12 +680,7 @@ cskburn_serial_write(cskburn_serial_device_t *dev, cskburn_serial_target_t targe
 			return -CSKBURN_ERR_FILE_READ_FAILED;
 		}
 
-		if (target == TARGET_FLASH) {
-			if ((ret = try_flash_block(dev, buffer, length, i)) != 0) {
-				LOGD_RET(ret, "DEBUG: flash_block %u failed", i);
-				return ret > 0 ? ret : -err_code;
-			}
-		} else if (target == TARGET_NAND) {
+		if (target == TARGET_NAND) {
 			if ((ret = try_nand_block(dev, buffer, length, i)) != 0) {
 				LOGD_RET(ret, "DEBUG: nand_block %u failed", i);
 				return ret > 0 ? ret : -err_code;
@@ -576,12 +704,7 @@ cskburn_serial_write(cskburn_serial_device_t *dev, cskburn_serial_target_t targe
 		}
 	}
 
-	if (target == TARGET_FLASH) {
-		if ((ret = cmd_flash_finish(dev)) != 0) {
-			LOGD_RET(ret, "DEBUG: flash_finish failed");
-			return ret > 0 ? ret : -err_code;
-		}
-	} else if (target == TARGET_NAND) {
+	if (target == TARGET_NAND) {
 		if ((ret = cmd_nand_finish(dev)) != 0) {
 			LOGD_RET(ret, "DEBUG: nand_finish failed");
 			return ret > 0 ? ret : -err_code;
@@ -711,6 +834,79 @@ cskburn_serial_read(cskburn_serial_device_t *dev, cskburn_serial_target_t target
 			return ret;
 		}
 	}
+
+	if (target == TARGET_FLASH) {
+		flash_segment_t segs[CSKBURN_FLASH_LAYOUT_MAX_DEVICES];
+		uint32_t seg_count = 0;
+		int ret = split_flash_segments(
+				dev, target, addr, size, segs, CSKBURN_FLASH_LAYOUT_MAX_DEVICES, &seg_count);
+		if (ret != 0) {
+			return ret;
+		}
+		if (seg_count > 1) {
+			uint64_t t1 = time_monotonic();
+			tee_writer_ctx_t ctx = {
+					.inner = writer,
+					.verify = md5 != NULL,
+					.total_received = 0,
+					.total_size = size,
+					.on_progress = on_progress,
+			};
+			writer_t tee_writer = {
+					.write = tee_writer_write,
+					.ctx = &ctx,
+			};
+			if (ctx.verify) {
+				mbedtls_md5_init(&ctx.seg_md5);
+				mbedtls_md5_init(&ctx.all_md5);
+				mbedtls_md5_starts(&ctx.all_md5);
+			}
+			for (uint32_t s = 0; s < seg_count; s++) {
+				uint8_t seg_remote_md5[16];
+				uint8_t seg_local_md5[16];
+				if (ctx.verify) {
+					mbedtls_md5_starts(&ctx.seg_md5);
+				}
+				if (dev->read_stream) {
+					ret = cmd_read_flash_stream(dev, segs[s].addr, segs[s].size, &tee_writer,
+							ctx.verify ? seg_remote_md5 : NULL, NULL);
+					if (ret != 0) {
+						LOGD_RET(ret,
+								"DEBUG: read_flash_stream at 0x%08X (%u bytes) failed",
+								segs[s].addr, segs[s].size);
+						ret = ret > 0 ? ret : -CSKBURN_ERR_FLASH_READ_FAILED;
+						break;
+					}
+				} else {
+					ret = cskburn_serial_read_legacy(dev, target, segs[s].addr, segs[s].size,
+							&tee_writer, ctx.verify ? seg_remote_md5 : NULL, NULL);
+					if (ret != 0) {
+						break;
+					}
+				}
+				if (ctx.verify) {
+					mbedtls_md5_finish(&ctx.seg_md5, seg_local_md5);
+					if (memcmp(seg_local_md5, seg_remote_md5, sizeof(seg_local_md5)) != 0) {
+						LOGD("DEBUG: segment 0x%08X+%u MD5 mismatch", segs[s].addr, segs[s].size);
+						ret = -CSKBURN_ERR_VERIFY_MISMATCH;
+						break;
+					}
+				}
+			}
+			if (ctx.verify) {
+				if (ret == 0) {
+					mbedtls_md5_finish(&ctx.all_md5, md5);
+				}
+				mbedtls_md5_free(&ctx.seg_md5);
+				mbedtls_md5_free(&ctx.all_md5);
+			}
+			if (ret == 0) {
+				print_time_spent_with_speed("Reading", t1, time_monotonic(), size);
+			}
+			return ret;
+		}
+	}
+
 	if (target == TARGET_FLASH && dev->read_stream) {
 		return cskburn_serial_read_stream(dev, target, addr, size, writer, md5, on_progress);
 	} else {
@@ -760,11 +956,21 @@ cskburn_serial_erase(
 	int ret;
 
 	if (target == TARGET_FLASH) {
-		uint64_t t1 = time_monotonic();
+		flash_segment_t segs[CSKBURN_FLASH_LAYOUT_MAX_DEVICES];
+		uint32_t seg_count = 0;
+		if ((ret = split_flash_segments(
+					 dev, target, addr, size, segs, CSKBURN_FLASH_LAYOUT_MAX_DEVICES, &seg_count)) !=
+				0) {
+			return ret;
+		}
 
-		if ((ret = cmd_flash_erase_region(dev, addr, size)) != 0) {
-			LOGD_RET(ret, "DEBUG: flash_erase_region 0x%08X+%u failed", addr, size);
-			return ret > 0 ? ret : -CSKBURN_ERR_FLASH_ERASE_FAILED;
+		uint64_t t1 = time_monotonic();
+		for (uint32_t s = 0; s < seg_count; s++) {
+			if ((ret = cmd_flash_erase_region(dev, segs[s].addr, segs[s].size)) != 0) {
+				LOGD_RET(ret, "DEBUG: flash_erase_region 0x%08X+%u failed", segs[s].addr,
+						segs[s].size);
+				return ret > 0 ? ret : -CSKBURN_ERR_FLASH_ERASE_FAILED;
+			}
 		}
 
 		uint64_t t2 = time_monotonic();
@@ -840,6 +1046,16 @@ cskburn_serial_verify(cskburn_serial_device_t *dev, cskburn_serial_target_t targ
 		uint64_t t1 = time_monotonic();
 
 		if ((ret = cmd_flash_md5sum(dev, addr, size, md5)) != 0) {
+			flash_segment_t segs[CSKBURN_FLASH_LAYOUT_MAX_DEVICES];
+			uint32_t seg_count = 0;
+			if (ret == 0xC3 &&
+					split_flash_segments(dev, target, addr, size, segs,
+							CSKBURN_FLASH_LAYOUT_MAX_DEVICES, &seg_count) == 0 &&
+					seg_count > 1) {
+				writer_t discard = {.write = discard_writer_write};
+				LOGD("DEBUG: loader rejected cross-flash MD5; falling back to segmented read");
+				return cskburn_serial_read(dev, target, addr, size, &discard, md5, NULL);
+			}
 			LOGD_RET(ret, "DEBUG: flash_md5sum 0x%08X+%u failed", addr, size);
 			return ret > 0 ? ret : -CSKBURN_ERR_VERIFY_READ_FAILED;
 		}
@@ -919,6 +1135,8 @@ cskburn_serial_get_flash_layout(
 		return -ENOTSUP;
 	}
 	dev->flash_layout_queried = true;
+	dev->has_flash_layout = false;
+	memset(&dev->flash_layout, 0, sizeof(dev->flash_layout));
 	dev->read_stream = false;
 	int ret = cmd_get_flash_layout(dev, layout);
 	if (ret != 0) {
@@ -935,6 +1153,8 @@ cskburn_serial_get_flash_layout(
 		total += layout->flash_size[i];
 	}
 	if (total != layout->total_size) return -EIO;
+	dev->flash_layout = *layout;
+	dev->has_flash_layout = true;
 	dev->read_stream = (layout->capabilities & CSKBURN_FLASH_LAYOUT_CAP_READ_STREAM) != 0;
 	LOGD("Flash read mode: %s", dev->read_stream ? "stream" : "legacy");
 	return 0;

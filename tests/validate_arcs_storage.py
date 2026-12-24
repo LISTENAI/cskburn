@@ -114,10 +114,10 @@ try:
             write(name + '-tail-write', address + offset, payload, emmc=True, baud=baud)
             expected[offset:offset+len(payload)] = payload
             assert read(name + '-tail-read', address, bank_size, True, baud) == expected
-    # CLI 拒绝零长度、跨协议边界、跨芯片边界，避免执行错误范围。
+    # CLI 拒绝零长度、跨协议边界、超出总容量，避免执行错误范围。
     run('reject-zero', ['--erase', '0:0'], emmc=True, error='E1001')
     run('reject-4g', ['--erase', '0xFFFFF000:8192'], emmc=True, error='E1006')
-    run('reject-cross-chip', ['--erase', '0xFFF000:8192'], error='E1006')
+    run('reject-oob', ['--erase', '0x2000000:4096'], error='E1006')
     run('reject-flash-unaligned', ['--erase', '0x600001:7'], error='E1005')
     # 专门检查 D2 读取：短末块、特殊 SLIP 字节，不依赖调试器。
     pattern = bytes([0xC0, 0xDB]) * 2048 + b'END'

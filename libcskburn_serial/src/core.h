@@ -32,6 +32,8 @@ struct _cskburn_serial_device_t {
 	bool loader_running;
 	bool read_stream;
 	bool flash_layout_queried;
+	bool has_flash_layout;
+	cskburn_flash_layout_t flash_layout;
 };
 
 #endif  // __LIB_CSKBURN_SERIAL_CORE__

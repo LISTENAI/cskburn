@@ -135,7 +135,7 @@
 形如 `ERROR [D0A]: Device busy or write queue full: partition 1`，前缀为 `D` 表示芯片内 burner 返回的业务状态码：
 
 - `D0A`：Flash 繁忙或写入队列满。工具会自动延迟重试；若仍复现，通常是擦除异常或供电不稳。
-- `DC3`：无效命令或参数不合法（如不支持的参数长度或跨双 Flash 边界）。
+- `DC3`：无效命令或参数不合法（如不支持的参数长度，或旧版 Loader 收到跨双 Flash 边界的单条指令）。
 - `DC4`：SPI Flash 操作失败。若发生在 `--lock` / `--unlock` 阶段，可能是旧版 burner 尚未适配该 Flash 型号（可用 `-v` 或报错中的 `flash-id` 核对），或硬件 `/WP` 引脚拉低 / SRP 锁死导致状态寄存器无法写入。
 - `DC5`：SPI Flash 解锁失败。
 - `DCE`：当前 burner 未适配该 Flash 型号的加解锁操作，请升级 burner 或通过 `--burner` 指定适配版本。
